@@ -610,6 +610,16 @@ export interface CaixaEnvio {
 
 // --- Disjuntores de envio e "Pausar tudo" (CONSTITUICAO §13; ADR 0016, Tarefa 4) ---
 
+/** Chave "Envio automático" (ADR 0020): ligada, o worker envia sozinho as mensagens aprovadas. */
+export interface EnvioAutomatico {
+  ligado: boolean;
+  alterado_em: string | null;
+  alterado_por_nome: string | null;
+  dentro_da_janela: boolean;
+  proxima_janela: string;
+  aprovadas_aguardando: number;
+}
+
 export interface EstadoOperacao {
   pausado: boolean;
   motivo: string | null;

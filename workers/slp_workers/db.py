@@ -167,6 +167,7 @@ toques = Table(
     # Caixa de Aprovação (migração 0008) — o Guardião avalia o texto final que o vendedor aprovou,
     # não o original do Redator: só ele reflete uma eventual edição em linha.
     Column("decisao_humana", String(20)),
+    Column("decidido_em", DateTime(timezone=True)),
     Column("assunto_final", String(200)),
     Column("corpo_final", Text),
     Column("enviado_em", DateTime(timezone=True)),

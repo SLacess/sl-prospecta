@@ -469,6 +469,8 @@ interface Opcoes {
   lote?: unknown;
   /** Cartões do CRM no lugar dos três padrão. */
   cartoesCrm?: { id: string; estado: string; destinos: { estado: string }[] }[];
+  /** Situação inicial da chave "Envio automático" (ADR 0020). */
+  envioAutomaticoLigado?: boolean;
 }
 
 function json(route: Route, status: number, corpo: unknown) {
@@ -498,6 +500,15 @@ export async function prepararPainel(page: Page, opcoes: Opcoes = {}) {
   let andamento = opcoes.andamento ?? ANDAMENTO_PADRAO;
   let consulta = 0;
   let fichaAtual = opcoes.ficha ?? FICHA;
+  const trocasEnvioAutomatico: boolean[] = [];
+  let envioAutomatico = {
+    ligado: Boolean(opcoes.envioAutomaticoLigado),
+    alterado_em: null as string | null,
+    alterado_por_nome: null as string | null,
+    dentro_da_janela: false,
+    proxima_janela: "2026-12-08T17:00:00Z",
+    aprovadas_aguardando: 3,
+  };
 
   await page.addInitScript(() => sessionStorage.setItem("slp_token", "token-de-teste"));
 
@@ -566,6 +577,39 @@ export async function prepararPainel(page: Page, opcoes: Opcoes = {}) {
       return json(route, 200, { id: "u1", nome: "Marcos", email: "m@x.com", papel: opcoes.papel ?? "vendedor" });
     }
     if (url.pathname === "/revisao/fase1") return json(route, 200, PLACAR);
+    if (url.pathname === "/operacao/envio-automatico") {
+      if (req.method() === "PUT") {
+        if ((opcoes.papel ?? "vendedor") !== "admin") return json(route, 403, { detail: "Só administradores." });
+        const { ligado } = req.postDataJSON() as { ligado: boolean };
+        trocasEnvioAutomatico.push(ligado);
+        envioAutomatico = { ...envioAutomatico, ligado, alterado_em: "2026-12-08T12:00:00Z", alterado_por_nome: "Marcos" };
+      }
+      return json(route, 200, envioAutomatico);
+    }
+    if (url.pathname === "/caixas-envio") {
+      return json(route, 200, [
+        {
+          id: "c1",
+          email: "marcos@prospeccao.exemplo.com.br",
+          nome_remetente: "Marcos",
+          ativa: true,
+          limite_diario: 20,
+          conectada_em: "2026-11-21T12:00:00Z",
+          erro_verificacao: null,
+        },
+      ]);
+    }
+    if (url.pathname === "/caixa-aprovacao") return json(route, 200, []);
+    if (url.pathname === "/caixa-aprovacao/placar") {
+      return json(route, 200, {
+        meta: 50,
+        aprovados: 0,
+        aprovados_dentro_da_meta: 0,
+        percentual_medio_editado: null,
+        atingido: false,
+        pendencias: [],
+      });
+    }
     if (url.pathname === "/crm/quadro") {
       consultasQuadro.push(url.search);
       const busca = url.searchParams.get("busca")?.toLowerCase();
@@ -654,5 +698,16 @@ export async function prepararPainel(page: Page, opcoes: Opcoes = {}) {
     return json(route, 404, { detail: "não simulado" });
   });
 
-  return { posts, confirmacoes, tentativas, revisoes, configs, envios, acoesLote, mudancas, consultasQuadro };
+  return {
+    posts,
+    confirmacoes,
+    tentativas,
+    revisoes,
+    configs,
+    envios,
+    acoesLote,
+    mudancas,
+    consultasQuadro,
+    trocasEnvioAutomatico,
+  };
 }

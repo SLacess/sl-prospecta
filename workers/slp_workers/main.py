@@ -4,8 +4,8 @@ Todo job do pipeline passa pelo orquestrador (CONSTITUICAO §5 e §7). Fase 1:
 `processar_empresa`, enfileirado pela API quando uma empresa entra (ou tem o site confirmado) e pelo
 worker-audit quando a auditoria técnica termina: roda o Pesquisador e o Auditor com IA.
 Fase 2: o mesmo job qualifica e mapeia decisores; `mapear_colunas_lote` identifica as colunas de uma planilha.
-Fase 3: o disjuntor de bounce (ADR 0016, Tarefa 4) roda sozinho num cron; o Mensageiro continua disparando
-só manualmente (`slp_workers.cli enviar`) — rede de segurança deliberada, além dos disjuntores (ADR 0016).
+Fase 3: o disjuntor de bounce (ADR 0016, Tarefa 4) roda sozinho num cron; o Mensageiro dispara pelo CLI
+(`slp_workers.cli enviar`) e, desde a ADR 0020, também num cron — só com a chave "Envio automático" ligada.
 
 Catch-up jobs (ADR 0018): qualificar, mapear decisores, gerar sequência e gerar relatório faltante rodam
 sozinhos num cron — antes, cada um só avançava se alguém entrasse por SSH e rodasse o comando do CLI
@@ -28,7 +28,9 @@ from slp_workers.llm import ClienteAnthropic
 from slp_workers.orchestrator.bounce import DependenciasBounce, DisjuntorBounce
 from slp_workers.orchestrator.budget import MAX_TENTATIVAS_JOB_IA
 from slp_workers.orchestrator.catchup import JOB_PROCESSAR_EMPRESA, retomar_travadas, tem_job_vivo
+from slp_workers.orchestrator.envio_automatico import rodada as rodada_envio_automatico
 from slp_workers.orchestrator.lotes import mapear_colunas_lote
+from slp_workers.orchestrator.mensageiro import DependenciasMensageiro
 from slp_workers.orchestrator.pipeline import processar_empresa
 from slp_workers.outreach.gmail import ClienteGmail
 from slp_workers.settings import get_config
@@ -139,6 +141,24 @@ async def retomar_travadas_job(ctx: dict) -> None:
         log.info("catch-up: %s empresa(s) travada(s) recolocada(s) na fila", len(retomadas))
 
 
+async def enviar_aprovados_job(ctx: dict) -> None:
+    """Envio automático dos toques aprovados (ADR 0020) — só roda com a chave "Envio automático" ligada no
+    painel (começa desligada). Toda trava do Mensageiro continua valendo; com a chave desligada, o envio
+    segue só manual (`slp_workers.cli enviar`), como na ADR 0016."""
+    config = ctx["config"]
+    deps = DependenciasMensageiro(
+        engine=ctx["engine"],
+        ia=ctx["ia"],
+        config=config,
+        gmail=ClienteGmail(config.google_oauth_client_id, config.google_oauth_client_secret),
+    )
+    situacao, contagem = await rodada_envio_automatico(deps, config.envio_max_por_rodada)
+    if contagem:
+        log.info("envio automático: %s", dict(contagem))
+    elif situacao not in ("desligado", "fora_da_janela_de_envio"):
+        log.info("envio automático: nada enviado (%s)", situacao)
+
+
 async def startup(ctx: dict) -> None:
     config = get_config()
     ctx["config"] = config
@@ -179,6 +199,8 @@ class WorkerSettings:
         cron(gerar_sequencias_job, minute={18, 48}, timeout=TIMEOUT_CRON_30MIN_S),
         # Só enfileira (o custo é o do próprio processar_empresa, sob os mesmos tetos)
         cron(retomar_travadas_job, minute={7, 37}, timeout=120),
+        # Manda e-mail de verdade: só com a chave "Envio automático" ligada no painel (ADR 0020)
+        cron(enviar_aprovados_job, minute={2, 17, 32, 47}, timeout=TIMEOUT_CRON_15MIN_S),
     ]
     on_startup = startup
     on_shutdown = shutdown

@@ -1,10 +1,9 @@
 """Mensageiro — envio real pela caixa conectada (CONSTITUICAO §9, §15.2; ADR 0016, Fase 3 Tarefa 4).
 
-Dispara manualmente via `python -m slp_workers.cli enviar` (mesmo padrão de gerar-sequencia e
-avaliar-guardiao): Marcos decide quando rodar, sempre podendo pré-visualizar com --listar antes. O disparo
-manual é uma rede de segurança a mais além dos disjuntores da Tarefa 4 (bounce automático, "Pausar tudo")
-— por isso o Mensageiro não roda num job periódico automático; a primeira coisa que ele checa é se a
-operação está pausada (`orchestrator/operacao.py`), e nesse caso não faz nada.
+Dispara manualmente via `python -m slp_workers.cli enviar` (pré-visualizável com --listar) e, desde a
+ADR 0020, também sozinho num cron do worker — só quando a chave "Envio automático" está ligada no painel
+(começa desligada; ver `orchestrator/envio_automatico.py`). A primeira coisa que ele checa é se a operação
+está pausada (`orchestrator/operacao.py`), e nesse caso não faz nada.
 
 Para cada toque aprovado, não enviado e de canal e-mail:
 0. só segue dentro da janela de horário do §9.1 (terça a quinta, 8h-10h30 e 14h-16h); fora dela, o toque
@@ -36,7 +35,16 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Engine, func, select, update
 
 from slp_workers.crypto import ErroCriptografia, descriptografar
-from slp_workers.db import caixas_envio, contatos, empresas, envios, registrar_evento, sequencias, toques
+from slp_workers.db import (
+    caixas_envio,
+    contatos,
+    empresas,
+    envios,
+    registrar_evento,
+    sequencias,
+    supressao,
+    toques,
+)
 from slp_workers.llm import ClienteIA
 from slp_workers.orchestrator.budget import inicio_do_dia
 from slp_workers.orchestrator.guardiao import DependenciasGuardiao, Guardiao
@@ -93,8 +101,8 @@ class Mensageiro:
             return conn.execute(
                 select(
                     toques, sequencias.c.empresa_id, sequencias.c.contato_id,
-                    contatos.c.nome.label("contato_nome"), contatos.c.email,
-                    empresas.c.nome.label("empresa_nome"),
+                    contatos.c.nome.label("contato_nome"), contatos.c.email, contatos.c.opt_out,
+                    empresas.c.nome.label("empresa_nome"), empresas.c.dominio,
                 )
                 .join(sequencias, sequencias.c.id == toques.c.sequencia_id)
                 .join(contatos, contatos.c.id == sequencias.c.contato_id)
@@ -123,6 +131,35 @@ class Mensageiro:
                 .order_by(func.coalesce(enviados_hoje.c.n, 0))
             ).all()
         return [c for c in linhas if c.id not in self.deps.caixas_invalidas]
+
+    def _motivo_supressao(self, linha: Any) -> str | None:
+        """Supressão e opt-out conferidos de novo na hora do envio (regra 3; CONSTITUICAO §15.1): o
+        Guardião pode ter liberado o texto dias antes, e um bounce ou pedido de descadastro chegado depois
+        não pode ser ignorado — com o envio automático (ADR 0020) essa distância fica comum."""
+        if linha.opt_out:
+            return f"{linha.contato_nome} pediu para não receber mais mensagens"
+        with self.deps.engine.connect() as conn:
+            if linha.email and conn.scalar(
+                select(supressao.c.id).where(supressao.c.email == linha.email).limit(1)
+            ):
+                return f"o e-mail {linha.email} entrou na lista de supressão"
+            if linha.dominio and conn.scalar(
+                select(supressao.c.id).where(supressao.c.dominio == linha.dominio).limit(1)
+            ):
+                return f"o domínio {linha.dominio} entrou na lista de supressão"
+        return None
+
+    def _bloquear(self, motivo: str) -> None:
+        with self.deps.engine.begin() as conn:
+            conn.execute(
+                update(toques)
+                .where(toques.c.id == self.toque_id)
+                .values(
+                    guardiao_resultado="bloqueado",
+                    guardiao_motivo=motivo,
+                    guardiao_avaliado_em=datetime.now(UTC),
+                )
+            )
 
     def _marcar_erro_caixa(self, caixa_id: uuid.UUID, mensagem: str) -> None:
         with self.deps.engine.begin() as conn:
@@ -192,6 +229,15 @@ class Mensageiro:
             linha = await asyncio.to_thread(self._contexto)
 
         if linha.guardiao_resultado != "aprovado":
+            return "bloqueado_pelo_guardiao"
+
+        motivo = await asyncio.to_thread(self._motivo_supressao, linha)
+        if motivo:
+            await asyncio.to_thread(self._bloquear, f"Envio bloqueado: {motivo}.")
+            await self.evento(
+                linha.empresa_id, linha.contato_id, "envio_bloqueado",
+                f"A mensagem para {linha.contato_nome} não foi enviada: {motivo}.",
+            )
             return "bloqueado_pelo_guardiao"
 
         candidatas = await asyncio.to_thread(self._caixas_disponiveis)

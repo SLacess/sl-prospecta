@@ -111,6 +111,14 @@ AUDITANDO — nunca com job vivo, nunca o que espera uma pessoa, no máximo 2 ve
 na largura toda, filtros na hora, "Só as que precisam de atenção", ordenação, atalhos de etapa, última
 atividade/"parado", atualização a cada minuto e próximo passo real da Fase 3 (Caixa de Aprovação).
 
+**Envio automático (08/12/2026, ADR 0020 — reabre o "Mensageiro só manual" da ADR 0016):** chave
+"Envio automático" em `config` (chave `envio_automatico`), **nasce desligada** e só um admin liga ou
+desliga, em `/caixas-envio`. Ligada, o cron `enviar_aprovados_job` (a cada 15min) passa as aprovadas, na
+ordem de aprovação, pelo mesmo `Mensageiro.executar` do disparo manual. Envia no máximo 5 por rodada
+(`ENVIO_MAX_POR_RODADA`) e só na janela do §9.1. Não roda com "Pausar tudo". O Mensageiro, nos dois
+caminhos, agora confere opt-out e supressão (e-mail e domínio) na hora do envio, mesmo com o Guardião já
+aprovado. A Caixa de Aprovação mostra se aprovar envia ou não.
+
 Critério para avançar: 50 e-mails aprovados por Marcos com menos de 20% de texto alterado.
 Fase 2 concluída em 18/11/2026 (lote de 100, score e decisores coerentes — ver ADR 0015).
 Próxima: **Fase 4 — Conversa, agenda e painel**. Não antecipe funcionalidades de fases futuras sem pedido explícito.
