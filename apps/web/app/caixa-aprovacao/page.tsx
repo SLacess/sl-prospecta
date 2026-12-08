@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { apiFetch, ErroApi, type FiltroCaixa, type ItemCaixaAprovacao, lerToken, type PlacarCaixa } from "@/lib/api";
 
+import { EnvioAutomatico } from "../envio-automatico";
 import { ItemCaixa } from "./item";
 
 const ABAS: { valor: FiltroCaixa; rotulo: string }[] = [
@@ -16,8 +17,8 @@ const ABAS: { valor: FiltroCaixa; rotulo: string }[] = [
 /**
  * Caixa de Aprovação (CONSTITUICAO §12.1, item 4; ADR 0014 e 0016): editar em linha, aprovar, rejeitar
  * com motivo. Aprovado e liberado pelo Guardião, o Mensageiro tenta enviar pela caixa conectada da vez
- * (rodízio) quando alguém roda `enviar` no worker — não há job automático ainda (ADR 0016). "Marcar como
- * enviada" continua disponível como confirmação manual para quando não há caixa conectada.
+ * (rodízio) quando alguém roda `enviar` no worker ou, com a chave "Envio automático" ligada, sozinho
+ * (ADR 0020). "Marcar como enviada" continua disponível como confirmação manual para quando não há caixa conectada.
  */
 export default function CaixaAprovacao() {
   const [filtro, setFiltro] = useState<FiltroCaixa>("pendentes");
@@ -57,11 +58,11 @@ export default function CaixaAprovacao() {
       <h1>Caixa de Aprovação</h1>
       <p className="lead">
         Edite o texto se precisar, aprove ou rejeite com um motivo. Depois de aprovado e avaliado pelo
-        Guardião, o Mensageiro envia pela caixa conectada da vez (ADR 0016) — hoje isso ainda depende de
-        alguém rodar o envio no worker, não acontece sozinho. Sem caixa conectada, copie o texto, envie
+        Guardião, o Mensageiro envia pela caixa conectada da vez. Sem caixa conectada, copie o texto, envie
         pela sua caixa de e-mail e marque como enviada aqui para a linha do tempo não ficar sem esse
         registro.
       </p>
+      <EnvioAutomatico podeAlterar={false} compacto />
       <p className="hint">
         Atalhos de teclado (funcionam fora dos campos de texto): <kbd>A</kbd> aprovar, <kbd>R</kbd> rejeitar,{" "}
         <kbd>S</kbd> marcar como enviada. Todos têm um botão equivalente.

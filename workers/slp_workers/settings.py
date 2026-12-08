@@ -14,6 +14,8 @@ class WorkerConfig(BaseSettings):
     # Disjuntor de custo (CONSTITUICAO §13) — mesma variável lida pela API
     daily_ai_budget_brl: Decimal = Decimal("30")
     business_timezone: str = "America/Sao_Paulo"
+    # Envio automático (ADR 0020): no máximo isto por rodada de 15 min, para espalhar os envios pela janela
+    envio_max_por_rodada: int = 5
 
     # IA — modelos nunca fixos no código de negócio (CONSTITUICAO §6). A chave vem de ANTHROPIC_API_KEY.
     model_analysis: str = "claude-sonnet-5-5"

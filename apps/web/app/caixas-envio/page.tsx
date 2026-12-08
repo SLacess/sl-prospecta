@@ -4,12 +4,14 @@ import { useCallback, useEffect, useState } from "react";
 
 import { apiFetch, type CaixaEnvio, ErroApi, lerToken, type UsuarioAtual } from "@/lib/api";
 
+import { EnvioAutomatico } from "../envio-automatico";
 import { RemoverCaixa } from "./remover-caixa";
 
 /**
  * Caixas de envio conectadas (CONSTITUICAO §9, §15.2; ADR 0016 — retomada da Fase 3, Tarefa 4): conectar
  * uma caixa pelo Google (OAuth), ver status, ativar/desativar/remover. O Mensageiro usa as caixas ativas
- * em rodízio quando alguém roda `python -m slp_workers.cli enviar` no worker (Tarefa 3).
+ * em rodízio quando alguém roda `python -m slp_workers.cli enviar` no worker (Tarefa 3) ou, com a chave
+ * "Envio automático" ligada, sozinho a cada 15 minutos (ADR 0020).
  */
 export default function CaixasEnvio() {
   const [usuario, setUsuario] = useState<UsuarioAtual | null>(null);
@@ -110,10 +112,12 @@ export default function CaixasEnvio() {
     <>
       <h1>Caixas de envio</h1>
       <p className="lead">
-        Conecte uma caixa do Gmail para o Mensageiro usar no rodízio de envio (ADR 0016). Conectar aqui
-        ainda não envia nada por si só: o Mensageiro só tenta enviar quando alguém roda o comando no
-        worker, pelas caixas ativas listadas abaixo, respeitando o limite diário de cada uma.
+        Conecte uma caixa do Gmail para o Mensageiro usar no rodízio de envio. Conectar não envia nada por si
+        só: o Mensageiro envia pelas caixas ativas listadas abaixo, respeitando o limite diário de cada uma,
+        quando alguém roda o comando no worker ou, com o envio automático ligado, sozinho.
       </p>
+
+      {usuario && <EnvioAutomatico podeAlterar={usuario.papel === "admin"} />}
 
       <div role="status" aria-live="polite" className={anuncio ? "status" : undefined}>
         {anuncio}
