@@ -431,3 +431,149 @@ def test_prompts_proibem_promessa_de_conformidade_total():
         if "100% acessível" in texto or "garantimos conformidade" in texto:
             # a proibição em si menciona a frase — confere que é proibição, não instrução de uso
             assert "proib" in texto.lower() or "nunca" in texto.lower()
+
+
+# --- ADR 0019: uma falha num contato não segura o lote ------------------------------------------------
+
+
+class IARedatorQuebrado(IASequenciaFalsa):
+    """O Redator falha para o contato cujo nome aparece em `quebra_para`; os demais seguem normais."""
+
+    def __init__(self, quebra_para: str, **kw):
+        super().__init__(**kw)
+        self.quebra_para = quebra_para
+
+    async def estruturado(self, *, modelo, sistema, conteudo, formato, effort, max_tokens):
+        if formato is Redacao and self.quebra_para in conteudo:
+            from slp_workers.llm import ErroIA
+
+            raise ErroIA(
+                "resposta fora do formato", consumo=Consumo(modelo=modelo, custo_brl=Decimal("0.02"))
+            )
+        return await super().estruturado(
+            modelo=modelo,
+            sistema=sistema,
+            conteudo=conteudo,
+            formato=formato,
+            effort=effort,
+            max_tokens=max_tokens,
+        )
+
+
+def test_falha_de_ia_num_contato_desfaz_a_sequencia_e_segue_para_o_proximo(
+    engine, config, empresa_preparando
+):
+    quebrado = _inserir_contato(engine, empresa_preparando, nome="Bruno Quebra", email="bruno@exemplo.com.br")
+    ok = _inserir_contato(engine, empresa_preparando, nome="Carla Certa", email="carla@exemplo.com.br")
+    _inserir_dossie_e_auditoria(engine, empresa_preparando)
+
+    resultado = asyncio.run(
+        Sequencia(
+            DependenciasSequencia(engine, IARedatorQuebrado("Bruno Quebra"), config), empresa_preparando
+        ).executar()
+    )
+
+    assert resultado == {str(quebrado): "falhou", str(ok): "sequencia_gerada"}
+    with engine.connect() as conn:
+        # Nada parcial sobra para o contato que falhou: na próxima rodada ele é gerado do zero
+        assert conn.scalar(select(sequencias.c.id).where(sequencias.c.contato_id == quebrado)) is None
+        assert conn.execute(select(toques)).all()  # só os do contato que deu certo
+        falha = conn.execute(
+            select(eventos).where(eventos.c.contato_id == quebrado, eventos.c.tipo == "sequencia_falhou")
+        ).one()
+        assert "nova tentativa" in falha.dados_json["mensagem"].lower()
+        # O gasto da chamada que falhou também fica registrado (CLAUDE.md regra 5)
+        assert conn.execute(
+            select(acoes_agentes).where(
+                acoes_agentes.c.contato_id == quebrado, acoes_agentes.c.agente == "sequencia"
+            )
+        ).one()
+
+
+def test_depois_de_tres_falhas_o_contato_para_de_ser_tentado(engine, config, empresa_preparando):
+    quebrado = _inserir_contato(engine, empresa_preparando, nome="Bruno Quebra")
+    _inserir_dossie_e_auditoria(engine, empresa_preparando)
+    ia = IARedatorQuebrado("Bruno Quebra")
+
+    for _ in range(4):
+        r = asyncio.run(Sequencia(DependenciasSequencia(engine, ia, config), empresa_preparando).executar())
+
+    assert r == {str(quebrado): "falhas_demais"}
+    assert ia.chamadas.count("Estrategia") == 3  # a quarta rodada não gasta nada
+
+
+def test_sequencia_orfa_antiga_e_refeita(engine, config, empresa_preparando):
+    contato_id = _inserir_contato(engine, empresa_preparando)
+    _inserir_dossie_e_auditoria(engine, empresa_preparando)
+    orfa = uuid.uuid4()
+    with engine.begin() as conn:
+        conn.execute(
+            sequencias.insert().values(
+                id=orfa,
+                empresa_id=empresa_preparando,
+                contato_id=contato_id,
+                persona="ti",
+                angulo="conformidade_legal",
+                criado_em=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        )
+        conn.execute(
+            toques.insert().values(
+                id=uuid.uuid4(),
+                sequencia_id=orfa,
+                dia=0,
+                canal="email",
+                status="planejada",
+                criado_em=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        )
+
+    r = asyncio.run(
+        Sequencia(DependenciasSequencia(engine, IASequenciaFalsa(), config), empresa_preparando).executar()
+    )
+
+    assert r == {str(contato_id): "sequencia_gerada"}
+    with engine.connect() as conn:
+        assert conn.scalar(select(sequencias.c.id).where(sequencias.c.id == orfa)) is None
+        seq_id = conn.scalar(select(sequencias.c.id).where(sequencias.c.contato_id == contato_id))
+        dia0 = conn.execute(select(toques).where(toques.c.sequencia_id == seq_id, toques.c.dia == 0)).one()
+    assert dia0.status == "rascunho"
+
+
+def test_sequencia_recente_sem_texto_nao_e_tocada(engine, config, empresa_preparando):
+    """Pode ser uma geração em andamento: só depois de 1 h ela conta como órfã."""
+    contato_id = _inserir_contato(engine, empresa_preparando)
+    _inserir_dossie_e_auditoria(engine, empresa_preparando)
+    with engine.begin() as conn:
+        seq = uuid.uuid4()
+        conn.execute(
+            sequencias.insert().values(
+                id=seq,
+                empresa_id=empresa_preparando,
+                contato_id=contato_id,
+                persona="ti",
+                angulo="conformidade_legal",
+                criado_em=datetime.now(UTC),
+            )
+        )
+    ia = IASequenciaFalsa()
+    r = asyncio.run(Sequencia(DependenciasSequencia(engine, ia, config), empresa_preparando).executar())
+    assert r == {str(contato_id): "ja_tem_sequencia"} and ia.chamadas == []
+
+
+def test_contato_suprimido_registra_o_evento_uma_vez_so(engine, config, empresa_preparando):
+    contato_id = _inserir_contato(engine, empresa_preparando)
+    _inserir_dossie_e_auditoria(engine, empresa_preparando)
+    with engine.begin() as conn:
+        conn.execute(supressao.insert().values(id=uuid.uuid4(), email="ana@exemplo.com.br", motivo="opt_out"))
+    for _ in range(3):  # o cron passa a cada 30 min
+        asyncio.run(
+            Sequencia(
+                DependenciasSequencia(engine, IASequenciaFalsa(), config), empresa_preparando
+            ).executar()
+        )
+    with engine.connect() as conn:
+        n = conn.execute(
+            select(eventos).where(eventos.c.contato_id == contato_id, eventos.c.tipo == "contato_suprimido")
+        ).all()
+    assert len(n) == 1

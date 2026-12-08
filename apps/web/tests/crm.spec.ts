@@ -1,7 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
 
-import { EMPRESA, prepararPainel } from "./api-falsa";
+import { CARTAO_FRIO, CARTAO_QUENTE, EMPRESA, prepararPainel } from "./api-falsa";
 
 async function semViolacoes(page: Page) {
   const resultado = await new AxeBuilder({ page })
@@ -41,8 +41,53 @@ test("quadro mostra colunas do funil e cartões com score em número e texto", a
   await expect(page.getByRole("article", { name: "Site Fora" })).toContainText(
     "Precisa de atenção: site não pôde ser lido",
   );
-  await expect(coluna(page, "Em sequência (0)")).toContainText("Usada na Fase 3");
+  await expect(coluna(page, "Em sequência (0)")).toContainText("Nenhuma empresa.");
   await semViolacoes(page);
+});
+
+test("resumo aponta o que precisa de atenção, mensagens para revisar e quem está parado", async ({ page }) => {
+  await prepararPainel(page, { papel: "vendedor" });
+  await page.goto("/crm");
+  await expect(page.getByText("1 precisa(m) de atenção")).toBeVisible();
+  await expect(page.getByRole("link", { name: "2 mensagem(ns) para revisar" })).toHaveAttribute(
+    "href",
+    "/caixa-aprovacao",
+  );
+  const quente = page.getByRole("article", { name: "Hospital Quente" });
+  await expect(quente.getByRole("link", { name: "Revisar mensagens de Hospital Quente" })).toBeVisible();
+  await expect(quente).toContainText("Última atividadehá 3 h");
+  // Parado há 10 dias: escrito por extenso, não só pela cor
+  await expect(page.getByRole("article", { name: "Hospital Frio" })).toContainText("há 10 dias (parado)");
+  await expect(page.getByText(/Atualizado às \d\d:\d\d/)).toBeVisible();
+});
+
+test("atalho de etapa leva o foco para a coluna", async ({ page }) => {
+  await prepararPainel(page, { papel: "vendedor" });
+  await page.goto("/crm");
+  await page.getByRole("navigation", { name: "Ir para a etapa" }).getByRole("link", { name: "Preparando abordagem 1" }).click();
+  await expect(page.getByRole("heading", { level: 2, name: "Preparando abordagem (1)" })).toBeFocused();
+});
+
+test("só as que precisam de atenção e limpar filtros", async ({ page }) => {
+  const { consultasQuadro } = await prepararPainel(page, { papel: "vendedor" });
+  await page.goto("/crm");
+  await page.getByLabel("Só as que precisam de atenção").check();
+  await expect(page.getByRole("main").getByRole("status")).toHaveText("1 empresa(s) no quadro com esses filtros.");
+  expect(consultasQuadro.at(-1)).toBe("?atencao=true");
+  await expect(page.getByRole("article", { name: "Hospital Frio" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Limpar filtros (1)" }).click();
+  await expect(page.getByRole("article", { name: "Hospital Frio" })).toBeVisible();
+  await expect(page.getByLabel("Buscar")).toBeFocused();
+  await semViolacoes(page);
+});
+
+test("ordenar por parado há mais tempo põe o cartão mais antigo primeiro", async ({ page }) => {
+  await prepararPainel(page, { papel: "vendedor", cartoesCrm: [CARTAO_QUENTE, { ...CARTAO_FRIO, estado: "PREPARANDO_ABORDAGEM" }] });
+  await page.goto("/crm");
+  const nomes = coluna(page, "Preparando abordagem (2)").getByRole("heading", { level: 3 });
+  await expect(nomes).toHaveText(["Hospital Quente", "Hospital Frio"]);
+  await page.getByLabel("Ordenar cartões").selectOption("parado");
+  await expect(nomes).toHaveText(["Hospital Frio", "Hospital Quente"]);
 });
 
 test("move só com teclado pelo diálogo, com motivo obrigatório, e o foco volta ao cartão", async ({ page }) => {
@@ -134,9 +179,9 @@ test("filtros vão para a consulta do quadro", async ({ page }) => {
   await page.getByLabel("Buscar").fill("quente");
   await page.getByLabel("Faixa do score").selectOption("quente");
   await page.getByLabel("Só as minhas").check();
-  await page.getByRole("button", { name: "Filtrar" }).click();
-  await expect(page.getByText("1 empresa(s) no quadro.")).toBeVisible();
-  expect(consultasQuadro.at(-1)).toBe("?busca=quente&faixa=quente&minhas=true");
+  // Sem botão "Filtrar": os filtros entram sozinhos
+  await expect(page.getByRole("main").getByRole("status")).toHaveText("1 empresa(s) no quadro com esses filtros.");
+  await expect.poll(() => consultasQuadro.at(-1)).toBe("?busca=quente&faixa=quente&minhas=true");
 });
 
 test("leitura vê o quadro sem botões de mover", async ({ page }) => {

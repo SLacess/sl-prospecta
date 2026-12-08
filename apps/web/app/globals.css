@@ -129,6 +129,8 @@ body {
 .app-conteudo { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 
 main { max-width: 960px; width: 100%; margin: 0 auto; padding: 2rem 1rem 4rem; }
+/* Telas de quadro (CRM) usam a largura toda: 16 colunas não cabem em 960px (ADR 0019) */
+main:has(> .pagina-larga) { max-width: none; padding-left: 1.5rem; padding-right: 1.5rem; }
 
 @media (max-width: 880px) {
   .app-shell { flex-direction: column; min-height: 0; }
@@ -438,30 +440,59 @@ button.secundario { background: var(--surface); color: var(--primary); }
 
 /* CRM Kanban: a faixa do score está sempre escrita; a borda colorida só reforça (§2.8) */
 .filtros-crm { display: flex; flex-wrap: wrap; gap: 0.75rem 1rem; align-items: flex-end; }
+.filtros-crm .filtro-busca { flex: 1 1 16rem; }
 .filtros-crm select { font: inherit; padding: 0.45rem; border: 2px solid var(--border); border-radius: 8px;
-  background: var(--surface); color: var(--text); }
-.filtros-crm .checagem-honestidade { margin: 0 0 0.6rem; }
+  background: var(--surface); color: var(--text); min-height: 44px; }
+.filtros-crm .checagem-honestidade { margin: 0; }
+.filtros-caixas { border: 0; margin: 0; padding: 0 0 0.6rem; display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; }
+.dica-filtros { flex-basis: 100%; margin: 0; }
+button.compacto { padding: 0.4rem 0.8rem; min-height: 36px; display: inline-flex; align-items: center; gap: 0.35rem; }
+
+.resumo-crm { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem 1rem;
+  margin: 1rem 0 0.5rem; }
+.resumo-crm p { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+.resumo-crm svg { vertical-align: -3px; }
+.resumo-atencao { color: var(--danger); font-weight: 600; }
+.resumo-atualizacao { gap: 0.75rem !important; }
+
+.etapas-crm ul { list-style: none; margin: 0 0 0.5rem; padding: 0; display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.etapas-crm a { display: inline-flex; align-items: center; gap: 0.4rem; min-height: 32px; padding: 0.2rem 0.7rem;
+  border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text);
+  text-decoration: none; font-size: 0.9rem; }
+.etapas-crm a:hover { border-color: var(--primary); text-decoration: underline; }
+.contagem-etapa { font-weight: 700; font-variant-numeric: tabular-nums; }
+
 .quadro { display: flex; gap: 0.75rem; overflow-x: auto; padding: 0.5rem 0 1rem; align-items: flex-start; }
-.coluna-crm { flex: 0 0 17rem; background: var(--bg); border: 2px solid var(--border); border-radius: var(--radius);
-  padding: 0.6rem; }
-.coluna-crm.recolhida { flex-basis: 11rem; }
+.coluna-crm { flex: 0 0 16.5rem; background: var(--bg); border: 2px solid var(--border); border-radius: var(--radius);
+  padding: 0.6rem; max-height: calc(100vh - 7rem); overflow-y: auto; }
+.coluna-crm.recolhida { flex-basis: 9.5rem; }
+.coluna-crm.recolhida h2 { font-size: 0.92rem; }
 .coluna-crm.alvo-ok { border-color: var(--primary); border-style: dashed; }
 .coluna-crm.alvo-nao { border-color: var(--danger); border-style: dotted; }
-.coluna-crm h2 { font-size: 1rem; margin: 0 0 0.5rem; }
+.coluna-crm h2 { font-size: 1rem; margin: 0 0 0.5rem; position: sticky; top: -0.6rem; background: var(--bg);
+  padding: 0.35rem 0; z-index: 1; }
 .coluna-crm .contagem { color: var(--text-muted); font-weight: 400; }
 .cartoes { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.6rem; }
 .cartao-crm { background: var(--surface); border: 1px solid var(--border); border-left: 6px solid var(--border);
-  border-radius: 8px; padding: 0.6rem; }
+  border-radius: 8px; padding: 0.6rem 0.7rem; }
 .cartao-crm[draggable="true"] { cursor: grab; }
 .cartao-crm.faixa-quente { border-left-color: var(--focus); }
 .cartao-crm.faixa-morno { border-left-color: var(--primary); }
-.cartao-crm h3 { font-size: 1rem; margin: 0; }
-.dados-cartao { margin: 0.4rem 0; display: grid; gap: 0.15rem; font-size: 0.92rem; }
-.dados-cartao div { display: flex; gap: 0.35rem; flex-wrap: wrap; }
-.dados-cartao dt { color: var(--text-muted); }
-.dados-cartao dt::after { content: ":"; }
-.dados-cartao dd { margin: 0; }
-.alerta-cartao { color: var(--danger); font-weight: 600; font-size: 0.92rem; margin: 0.25rem 0; }
+.cartao-crm.com-problema { border-color: var(--danger); border-left-color: var(--danger); }
+.cartao-crm h3 { font-size: 1rem; margin: 0; overflow-wrap: anywhere; }
+.cartao-dominio { margin: 0.1rem 0 0; font-size: 0.85rem; color: var(--text-muted); overflow-wrap: anywhere; }
+.dados-cartao { margin: 0.45rem 0; display: grid; grid-template-columns: 1fr 1fr; gap: 0.3rem 0.6rem;
+  font-size: 0.9rem; }
+.dados-cartao > div { display: flex; flex-direction: column; grid-column: 1 / -1; }
+.dados-cartao > div.par { grid-column: auto; }
+.dados-cartao dt { color: var(--text-muted); font-size: 0.8rem; }
+.dados-cartao dd { margin: 0; display: flex; align-items: center; gap: 0.25rem; flex-wrap: wrap; }
+.dados-cartao .parado dd { color: var(--danger); font-weight: 600; }
+.alerta-cartao { color: var(--danger); font-weight: 600; font-size: 0.9rem; margin: 0.35rem 0 0;
+  display: flex; gap: 0.3rem; align-items: flex-start; }
+.alerta-cartao svg { flex: none; margin-top: 2px; }
+.acoes-cartao { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+.link-cartao { font-weight: 600; font-size: 0.9rem; }
 .dialogo { border: 2px solid var(--border); border-radius: var(--radius); padding: 1.25rem; max-width: 32rem;
   width: calc(100% - 2rem); background: var(--surface); color: var(--text); }
 .dialogo::backdrop { background: rgb(0 0 0 / 0.45); }
@@ -534,5 +565,5 @@ kbd { font: 0.78rem var(--font-inter), monospace; border: 1px solid var(--border
 
 @media (max-width: 600px) {
   .quadro { flex-direction: column; overflow-x: visible; }
-  .coluna-crm, .coluna-crm.recolhida { flex-basis: auto; width: 100%; }
+  .coluna-crm, .coluna-crm.recolhida { flex-basis: auto; width: 100%; max-height: none; }
 }

@@ -82,7 +82,10 @@ EVENTOS_DE_PROBLEMA = {
     "dominio_ja_cadastrado": "site já pertence a outra empresa",
     "falha_enfileirar": "não entrou na fila",
     "teto_por_empresa": "teto de custo de IA atingido",
+    "sequencia_falhou": "geração da mensagem falhou",
 }
+# Falhas que o próprio worker tenta de novo sozinho (ADR 0019) — o "Tentar novamente" da ficha não ajuda
+TENTADAS_PELO_WORKER = {"sequencia_falhou"}
 
 
 @dataclass(frozen=True)
@@ -107,9 +110,34 @@ def transicao_permitida(origem: E, destino: E) -> bool:
     return any(d.estado == destino for d in destinos_manuais(origem))
 
 
-def proximo_passo(estado: E, faixa: str | None, contatos_validos: int, problema: str | None) -> str:
+@dataclass(frozen=True)
+class Abordagem:
+    """Situação das mensagens de dia 0 de uma empresa (Caixa de Aprovação; ADR 0016)."""
+
+    a_revisar: int = 0  # rascunho sem decisão humana
+    aprovadas: int = 0  # aprovadas e ainda não enviadas
+    sequencias: int = 0
+
+
+def proximo_passo(
+    estado: E,
+    faixa: str | None,
+    contatos_validos: int,
+    problema: str | None,
+    abordagem: Abordagem | None = None,
+) -> str:
     if problema:
         return f"Ver na ficha: {problema}"
+    ab = abordagem or Abordagem()
+    if estado == E.preparando_abordagem:
+        # A Fase 3 está no ar: o próximo passo é concreto, não mais "aguarda a Fase 3"
+        if ab.a_revisar:
+            return f"Revisar {ab.a_revisar} mensagem(ns) na Caixa de Aprovação"
+        if ab.aprovadas:
+            return f"{ab.aprovadas} mensagem(ns) aprovada(s), aguardando envio"
+        if ab.sequencias:
+            return "Mensagens revisadas: ver na ficha"
+        return "Gerando as mensagens (automático)"
     passos = {
         E.novo: "Na fila de processamento",
         E.pesquisando: "Pesquisa em andamento",
@@ -118,7 +146,10 @@ def proximo_passo(estado: E, faixa: str | None, contatos_validos: int, problema:
         E.mapeando_decisores: (
             "Sem decisor com e-mail verificado: decidir" if contatos_validos == 0 else "Buscando decisores"
         ),
-        E.preparando_abordagem: "Aguarda a Fase 3 (abordagem)",
+        E.em_sequencia: "Sequência em andamento: aguardar resposta",
+        E.sem_resposta: "Decidir: nova abordagem ou arquivar",
+        E.respondeu: "Responder e propor uma reunião",
+        E.nao_interessado: "Encerrado pelo contato",
         E.reuniao_agendada: "Fazer a reunião e registrar o resultado",
         E.proposta_enviada: "Acompanhar a proposta",
         E.negociacao: "Fechar: ganho ou perdido",
@@ -126,7 +157,20 @@ def proximo_passo(estado: E, faixa: str | None, contatos_validos: int, problema:
         E.perdido: "Encerrado",
         E.arquivado: "Arquivado; pode ser reaberto",
     }
-    return passos.get(estado, "Aguarda a Fase 3")
+    return passos.get(estado, "Ver na ficha")
+
+
+def ultimas_atividades(db: Session, ids: list[uuid.UUID]) -> dict[uuid.UUID, object]:
+    """Quando cada empresa teve o último evento na linha do tempo — para achar quem está parado."""
+    if not ids:
+        return {}
+    return dict(
+        db.execute(
+            select(Evento.empresa_id, func.max(Evento.ocorrido_em))
+            .where(Evento.empresa_id.in_(ids))
+            .group_by(Evento.empresa_id)
+        ).all()
+    )
 
 
 def problemas(db: Session, ids: list[uuid.UUID]) -> dict[uuid.UUID, str]:

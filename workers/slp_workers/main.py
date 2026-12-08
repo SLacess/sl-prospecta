@@ -9,12 +9,14 @@ só manualmente (`slp_workers.cli enviar`) — rede de segurança deliberada, al
 
 Catch-up jobs (ADR 0018): qualificar, mapear decisores, gerar sequência e gerar relatório faltante rodam
 sozinhos num cron — antes, cada um só avançava se alguém entrasse por SSH e rodasse o comando do CLI
-correspondente. Processam só o que nunca foi tentado (idempotentes) e já param sozinhos nos tetos de
-crédito/custo existentes; nenhum manda e-mail.
+correspondente. ADR 0019 os endureceu (timeouts explícitos, prazo por rodada, uma falha não segura o lote)
+e acrescentou a retomada automática de quem travou no começo do pipeline. Processam só o que nunca foi
+tentado (idempotentes) e já param sozinhos nos tetos de crédito/custo existentes; nenhum manda e-mail.
 """
 
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime
 
 from arq import cron, func
@@ -25,6 +27,7 @@ from slp_workers.db import make_engine
 from slp_workers.llm import ClienteAnthropic
 from slp_workers.orchestrator.bounce import DependenciasBounce, DisjuntorBounce
 from slp_workers.orchestrator.budget import MAX_TENTATIVAS_JOB_IA
+from slp_workers.orchestrator.catchup import JOB_PROCESSAR_EMPRESA, retomar_travadas, tem_job_vivo
 from slp_workers.orchestrator.lotes import mapear_colunas_lote
 from slp_workers.orchestrator.pipeline import processar_empresa
 from slp_workers.outreach.gmail import ClienteGmail
@@ -32,6 +35,17 @@ from slp_workers.settings import get_config
 from slp_workers.web.ratelimit import LimitadorRedis
 
 log = logging.getLogger("slp_workers")
+
+# Timeouts explícitos (ADR 0019). O padrão do arq é 300 s: cortava o processar_empresa quando ele emendava
+# Auditor com IA + Mapeador (só o Apify pode levar 150 s) e os catch-ups de vários prospects no meio.
+TIMEOUT_PROCESSAR_S = 15 * 60
+TIMEOUT_CRON_15MIN_S = 13 * 60  # sempre abaixo do intervalo: duas rodadas nunca se sobrepõem
+TIMEOUT_CRON_30MIN_S = 27 * 60
+FOLGA_PRAZO_S = 4 * 60  # para de pegar prospect novo antes do timeout, em vez de ser cortado no meio
+
+
+def _prazo(timeout_s: int) -> float:
+    return time.monotonic() + timeout_s - FOLGA_PRAZO_S
 
 
 async def ping(ctx: dict) -> str:
@@ -77,9 +91,14 @@ async def mapear_decisores_job(ctx: dict) -> None:
     from slp_workers.cli import _mapear, _para_mapear
 
     alvo = await asyncio.to_thread(_para_mapear, None)
+    # Quem ainda tem processar_empresa vivo (rodando ou adiado por falta de crédito) é mapeado por ele —
+    # sem este filtro, os dois buscariam os mesmos decisores e gastariam crédito do Apollo em dobro
+    redis = ctx.get("redis")
+    if redis is not None:
+        alvo = [e for e in alvo if not await tem_job_vivo(redis, e.id)]
     if alvo:
         log.info("catch-up: mapeando decisores de %s empresa(s)", len(alvo))
-        await _mapear(alvo)
+        await _mapear(alvo, prazo=_prazo(TIMEOUT_CRON_30MIN_S))
 
 
 async def gerar_sequencias_job(ctx: dict) -> None:
@@ -90,7 +109,7 @@ async def gerar_sequencias_job(ctx: dict) -> None:
     alvo = await asyncio.to_thread(_para_gerar_sequencia, None)
     if alvo:
         log.info("catch-up: gerando sequência de %s empresa(s)", len(alvo))
-        await _gerar_sequencias(alvo)
+        await _gerar_sequencias(alvo, prazo=_prazo(TIMEOUT_CRON_30MIN_S))
 
 
 async def gerar_relatorios_job(ctx: dict) -> None:
@@ -99,6 +118,25 @@ async def gerar_relatorios_job(ctx: dict) -> None:
     from slp_workers.cli import _gerar_faltantes
 
     await _gerar_faltantes(listar=False)
+
+
+async def retomar_travadas_job(ctx: dict) -> None:
+    """Recoloca na fila quem travou em NOVO/PESQUISANDO/AUDITANDO (ADR 0019) — catch-up de `retomar`,
+    com as travas de `orchestrator.catchup`: nunca mexe em job vivo nem no que espera uma pessoa."""
+    redis = ctx["redis"]
+
+    async def job_vivo(empresa_id) -> bool:
+        return await tem_job_vivo(redis, empresa_id)
+
+    async def enfileirar(empresa_id) -> bool:
+        job = await redis.enqueue_job(
+            JOB_PROCESSAR_EMPRESA, str(empresa_id), _job_id=f"{JOB_PROCESSAR_EMPRESA}:{empresa_id}"
+        )
+        return job is not None
+
+    retomadas = await retomar_travadas(ctx["engine"], job_vivo, enfileirar)
+    if retomadas:
+        log.info("catch-up: %s empresa(s) travada(s) recolocada(s) na fila", len(retomadas))
 
 
 async def startup(ctx: dict) -> None:
@@ -124,19 +162,23 @@ class WorkerSettings:
     # keep_result=0: o job_id fixo evita duplicata só enquanto o job existe; terminado, a empresa pode voltar
     functions = [
         ping,
-        func(processar_empresa, max_tries=MAX_TENTATIVAS_JOB_IA, keep_result=0),
+        func(
+            processar_empresa, max_tries=MAX_TENTATIVAS_JOB_IA, keep_result=0, timeout=TIMEOUT_PROCESSAR_S
+        ),
         func(mapear_colunas_lote, max_tries=1, keep_result=0),
     ]
     cron_jobs = [
         cron(heartbeat, minute={0, 15, 30, 45}),
-        cron(verificar_bounce_job, minute={5, 20, 35, 50}),
+        cron(verificar_bounce_job, minute={5, 20, 35, 50}, timeout=TIMEOUT_CRON_15MIN_S),
         # Sem custo de IA: a cada 15 min.
-        cron(qualificar_faltantes_job, minute={10, 25, 40, 55}),
-        cron(gerar_relatorios_job, minute={12, 27, 42, 57}),
+        cron(qualificar_faltantes_job, minute={10, 25, 40, 55}, timeout=TIMEOUT_CRON_15MIN_S),
+        cron(gerar_relatorios_job, minute={12, 27, 42, 57}, timeout=TIMEOUT_CRON_15MIN_S),
         # Gastam crédito do Apollo/Apify ou orçamento de IA: a cada 30 min, para dar tempo dos tetos
         # diários refletirem e não martelar as APIs externas.
-        cron(mapear_decisores_job, minute={3, 33}),
-        cron(gerar_sequencias_job, minute={18, 48}),
+        cron(mapear_decisores_job, minute={3, 33}, timeout=TIMEOUT_CRON_30MIN_S),
+        cron(gerar_sequencias_job, minute={18, 48}, timeout=TIMEOUT_CRON_30MIN_S),
+        # Só enfileira (o custo é o do próprio processar_empresa, sob os mesmos tetos)
+        cron(retomar_travadas_job, minute={7, 37}, timeout=120),
     ]
     on_startup = startup
     on_shutdown = shutdown

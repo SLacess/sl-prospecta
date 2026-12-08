@@ -231,3 +231,97 @@ def test_funil(client, db, vendedor_headers):
         "com_decisores": 2,
         "reunioes": 1,
     }
+
+
+# --- ADR 0019: CRM mais útil no dia a dia ------------------------------------------------------
+
+
+def _sequencia(db, empresa, contato_nome, *, decisao=None, enviado=False):
+    from datetime import UTC, datetime
+
+    from app.models import Sequencia, Toque
+
+    contato = Contato(
+        empresa_id=empresa.id,
+        nome=contato_nome,
+        area="TI",
+        email=f"{contato_nome}@x.com.br",
+        email_status="valido",
+        fonte="apollo",
+    )
+    db.add(contato)
+    db.flush()
+    seq = Sequencia(
+        empresa_id=empresa.id,
+        contato_id=contato.id,
+        persona="ti",
+        angulo="conformidade_legal",
+        achado_titulo="Achado",
+        achado_pagina_url="https://x.com.br",
+        gancho_justificativa="g",
+    )
+    db.add(seq)
+    db.flush()
+    db.add(
+        Toque(
+            sequencia_id=seq.id,
+            dia=0,
+            canal="email",
+            status="rascunho",
+            conteudo_sugerido="c",
+            decisao_humana=decisao,
+            enviado_em=datetime.now(UTC) if enviado else None,
+        )
+    )
+    db.commit()
+
+
+def test_proximo_passo_da_abordagem_aponta_a_caixa_de_aprovacao(client, db, vendedor_headers):
+    sem_msg = _empresa(db, "Gerando", E.preparando_abordagem)
+    revisar = _empresa(db, "Revisar", E.preparando_abordagem)
+    _sequencia(db, revisar, "ana")
+    _sequencia(db, revisar, "bia")
+    aprovada = _empresa(db, "Aprovada", E.preparando_abordagem)
+    _sequencia(db, aprovada, "caio", decisao="aprovado")
+
+    cartoes = {
+        c["nome"]: c
+        for c in _coluna(client.get("/crm/quadro", headers=vendedor_headers).json(), "PREPARANDO_ABORDAGEM")[
+            "cartoes"
+        ]
+    }
+    assert cartoes[sem_msg.nome]["proximo_passo"] == "Gerando as mensagens (automático)"
+    assert cartoes[revisar.nome]["proximo_passo"] == "Revisar 2 mensagem(ns) na Caixa de Aprovação"
+    assert cartoes[revisar.nome]["mensagens_a_revisar"] == 2
+    assert cartoes[aprovada.nome]["proximo_passo"] == "1 mensagem(ns) aprovada(s), aguardando envio"
+
+
+def test_filtro_precisa_de_atencao_e_ultima_atividade(client, db, vendedor_headers):
+    ok = _empresa(db, "Tranquila", E.pesquisando)
+    db.add(Evento(empresa_id=ok.id, tipo="lendo_pagina", origem="sistema", dados_json={"mensagem": "x"}))
+    travada = _empresa(db, "Travada", E.pesquisando)
+    db.add(
+        Evento(
+            empresa_id=travada.id, tipo="site_indisponivel", origem="sistema", dados_json={"mensagem": "x"}
+        )
+    )
+    db.commit()
+
+    todas = client.get("/crm/quadro", headers=vendedor_headers).json()
+    assert all(c["ultima_atividade"] for c in _coluna(todas, "PESQUISANDO")["cartoes"])
+    q = client.get("/crm/quadro", params={"atencao": "true"}, headers=vendedor_headers).json()
+    assert q["total"] == 1
+    assert [c["nome"] for c in _coluna(q, "PESQUISANDO")["cartoes"]] == ["Travada"]
+
+
+def test_falha_na_geracao_da_mensagem_aparece_mas_nao_oferece_tentar_novamente(client, db, vendedor_headers):
+    e = _empresa(db, "Msg", E.preparando_abordagem)
+    db.add(Evento(empresa_id=e.id, tipo="sequencia_falhou", origem="sistema", dados_json={"mensagem": "x"}))
+    db.commit()
+    cartao = _coluna(client.get("/crm/quadro", headers=vendedor_headers).json(), "PREPARANDO_ABORDAGEM")[
+        "cartoes"
+    ][0]
+    assert cartao["problema"] == "geração da mensagem falhou"
+    # O worker tenta de novo sozinho; reenfileirar processar_empresa não faria nada nesse estado
+    ficha = client.get(f"/empresas/{e.id}/ficha", headers=vendedor_headers).json()
+    assert ficha["permite_tentar_novamente"] is False

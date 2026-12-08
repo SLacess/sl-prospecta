@@ -48,6 +48,7 @@ empresas = Table(
     Column("porte", String(40)),
     Column("score", Integer),
     Column("estado", Enum(*ESTADOS, name="estado_prospect")),
+    Column("criado_em", DateTime(timezone=True), server_default=func.now()),
 )
 
 eventos = Table(

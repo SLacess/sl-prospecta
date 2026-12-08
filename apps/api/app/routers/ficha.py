@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.artefatos import Armazenamento, chave_de, chave_relatorio, get_armazenamento
-from app.crm import EVENTOS_DE_PROBLEMA
+from app.crm import EVENTOS_DE_PROBLEMA, TENTADAS_PELO_WORKER
 from app.db import get_db
 from app.deps import get_current_user, require_role
 from app.models import Auditoria, Contato, Empresa, EstadoProspect, Evento, Papel, Sequencia, Toque, Usuario
@@ -35,7 +35,9 @@ from app.timeline import registrar_evento
 EVENTOS_DE_MAPEAMENTO = ("decisores_encontrados", "sem_decisores")
 # Falhas de processamento que o vendedor pode tentar de novo pela ficha — excluídas as que já têm uma
 # resolução própria (confirmar o site) em vez de um simples reenfileiramento (CONSTITUICAO §13).
-EVENTOS_RETENTAVEIS = set(EVENTOS_DE_PROBLEMA) - {"confirmacao_dominio", "dominio_ja_cadastrado"}
+EVENTOS_RETENTAVEIS = (
+    set(EVENTOS_DE_PROBLEMA) - {"confirmacao_dominio", "dominio_ja_cadastrado"} - TENTADAS_PELO_WORKER
+)
 
 router = APIRouter(tags=["ficha do prospect"])
 

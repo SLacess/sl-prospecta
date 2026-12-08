@@ -29,12 +29,21 @@ import sys
 
 from arq import create_pool
 from arq.connections import RedisSettings
-from sqlalchemy import exists, select
+from sqlalchemy import exists, func, select
 
 from slp_workers.db import auditorias, empresas, make_engine, qualificacoes
 from slp_workers.settings import get_config
 
 ESTADOS_EM_ANDAMENTO = ("NOVO", "PESQUISANDO", "AUDITANDO")
+MAX_FALHAS_MAPEAMENTO = 3  # depois disso, só o "Tentar novamente" da ficha (ADR 0019)
+
+
+def _no_prazo(prazo: float | None) -> bool:
+    """Os jobs do cron recebem um prazo (time.monotonic) um pouco antes do timeout do arq: param de pegar
+    empresa nova em vez de serem cortados no meio de uma (ADR 0019). O CLI manual roda sem prazo."""
+    import time
+
+    return prazo is None or time.monotonic() < prazo
 
 
 def _pendentes() -> list:
@@ -178,14 +187,27 @@ def _para_mapear(empresa_id: str | None) -> list:
                 ja = exists().where(
                     eventos.c.empresa_id == empresas.c.id, eventos.c.tipo.in_(EVENTOS_DE_MAPEAMENTO)
                 )
-                consulta = consulta.where(empresas.c.estado == MAPEANDO_DECISORES, ~ja)
+                # Domínio suprimido não muda sozinho; quem falhou demais espera o "Tentar novamente" da
+                # ficha (ADR 0019) — senão o cron repetiria o mesmo erro, e o gasto, a cada 30 min
+                suprimido = exists().where(
+                    eventos.c.empresa_id == empresas.c.id, eventos.c.tipo == "dominio_suprimido"
+                )
+                falhas = (
+                    select(func.count())
+                    .where(eventos.c.empresa_id == empresas.c.id, eventos.c.tipo == "mapeamento_falhou")
+                    .scalar_subquery()
+                )
+                consulta = consulta.where(
+                    empresas.c.estado == MAPEANDO_DECISORES, ~ja, ~suprimido, falhas < MAX_FALHAS_MAPEAMENTO
+                )
             return conn.execute(consulta.order_by(empresas.c.nome)).all()
     finally:
         engine.dispose()
 
 
-async def _mapear(alvo: list) -> int:
-    from slp_workers.llm import ClienteAnthropic
+async def _mapear(alvo: list, prazo: float | None = None) -> int:
+    from slp_workers.db import registrar_evento
+    from slp_workers.llm import ClienteAnthropic, ErroIA
     from slp_workers.orchestrator.decisores import (
         CreditosEsgotados,
         DependenciasDecisores,
@@ -210,13 +232,25 @@ async def _mapear(alvo: list) -> int:
     feitas = 0
     try:
         for e in alvo:
+            if not _no_prazo(prazo):
+                print("Prazo desta rodada esgotado: as demais ficam para a próxima.")
+                break
             try:
                 r = await Mapeamento(deps, e.id).executar()
             except (CreditosEsgotados, OrcamentoApifyEsgotado) as exc:
                 print(f"Parado: {exc}. As demais ficam para amanhã.")
                 break
-            except (ErroApollo, ErroApify) as exc:
-                print(f"erro do Apollo/Apify  {e.nome}: {exc}")
+            except (ErroApollo, ErroApify, ErroIA) as exc:
+                # Uma empresa com erro não segura as demais; a falha fica na ficha (ADR 0019)
+                print(f"erro no mapeamento  {e.nome}: {exc}")
+                if not getattr(exc, "transitorio", False):
+                    await asyncio.to_thread(
+                        registrar_evento,
+                        engine,
+                        e.id,
+                        "mapeamento_falhou",
+                        f"O mapeamento de decisores falhou: {exc}. Use \"Tentar novamente\" na ficha.",
+                    )
                 continue
             feitas += r in ("decisores_mapeados", "sem_decisores")
             print(f"{r:<22} {e.nome}")
@@ -273,8 +307,6 @@ def _para_gerar_sequencia(empresa_id: str | None) -> list:
 
 
 def _contatos_elegiveis(empresa_ids: list) -> int:
-    from sqlalchemy import func
-
     from slp_workers.db import contatos, sequencias
 
     if not empresa_ids:
@@ -300,7 +332,7 @@ def _contatos_elegiveis(empresa_ids: list) -> int:
         engine.dispose()
 
 
-async def _gerar_sequencias(alvo: list) -> int:
+async def _gerar_sequencias(alvo: list, prazo: float | None = None) -> int:
     from slp_workers.llm import ClienteAnthropic
     from slp_workers.orchestrator.sequencia import CustoDiarioEsgotado, DependenciasSequencia, Sequencia
 
@@ -310,6 +342,9 @@ async def _gerar_sequencias(alvo: list) -> int:
     feitas = 0
     try:
         for e in alvo:
+            if not _no_prazo(prazo):
+                print("Prazo desta rodada esgotado: as demais ficam para a próxima.")
+                break
             try:
                 r = await Sequencia(deps, e.id).executar()
             except CustoDiarioEsgotado as exc:

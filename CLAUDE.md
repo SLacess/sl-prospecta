@@ -102,6 +102,15 @@ sequência e geração do mini-relatório em PDF rodam sozinhos num cron a cada 
 custo/crédito existentes. O Mensageiro continua disparando só manualmente (decisão da ADR 0016, não
 reaberta), mas agora respeita a janela de horário do §9.1 mesmo no disparo manual.
 
+**Revisão e endurecimento (08/12/2026, ADR 0019):** jobs do worker com timeout explícito (o padrão de
+300s do arq cortava o pipeline e os catch-ups no meio); uma falha de IA numa empresa/contato não trava
+mais o lote (no máximo 3 tentativas cada); sequência pela metade é desfeita em vez de ficar órfã; o cron
+de decisores pula quem tem `processar_empresa` vivo (evita crédito do Apollo em dobro). Novo cron
+`retomar_travadas_job` (`orchestrator/catchup.py`) recoloca na fila quem travou em NOVO/PESQUISANDO/
+AUDITANDO — nunca com job vivo, nunca o que espera uma pessoa, no máximo 2 vezes por empresa. CRM: quadro
+na largura toda, filtros na hora, "Só as que precisam de atenção", ordenação, atalhos de etapa, última
+atividade/"parado", atualização a cada minuto e próximo passo real da Fase 3 (Caixa de Aprovação).
+
 Critério para avançar: 50 e-mails aprovados por Marcos com menos de 20% de texto alterado.
 Fase 2 concluída em 18/11/2026 (lote de 100, score e decisores coerentes — ver ADR 0015).
 Próxima: **Fase 4 — Conversa, agenda e painel**. Não antecipe funcionalidades de fases futuras sem pedido explícito.

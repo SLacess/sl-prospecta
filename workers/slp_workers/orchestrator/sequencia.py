@@ -42,6 +42,7 @@ from slp_workers.db import (
     contatos,
     dossies,
     empresas,
+    eventos,
     microsites,
     registrar_acao,
     registrar_evento,
@@ -49,7 +50,7 @@ from slp_workers.db import (
     supressao,
     toques,
 )
-from slp_workers.llm import ClienteIA, Consumo
+from slp_workers.llm import ClienteIA, Consumo, ErroIA
 from slp_workers.orchestrator.budget import verificar_disjuntor
 from slp_workers.settings import WorkerConfig
 
@@ -57,6 +58,12 @@ PREPARANDO_ABORDAGEM = "PREPARANDO_ABORDAGEM"
 MAX_TENTATIVAS = 3
 ASSINATURA_PADRAO = "Equipe Sinal Link Acessibilidade"
 EXPIRACAO_MICROSITE = timedelta(days=120)  # CONSTITUICAO §17
+# Uma falha de IA num contato não derruba o lote (ADR 0019): a sequência parcial é desfeita e o contato volta
+# a ser tentado na rodada seguinte do cron — até este limite, para não queimar orçamento num erro permanente.
+MAX_FALHAS_POR_CONTATO = 3
+# Sequência sem o texto do dia 0 há mais que isso é sobra de uma geração interrompida (worker reiniciado,
+# tempo esgotado): é desfeita e gerada de novo. Bem acima do timeout do job, para não pegar uma em andamento.
+ORFA_DEPOIS_DE = timedelta(hours=1)
 
 
 class CustoDiarioEsgotado(Exception):
@@ -98,6 +105,7 @@ class DependenciasSequencia:
 class Sequencia:
     deps: DependenciasSequencia
     empresa_id: uuid.UUID
+    _sequencia_em_andamento: uuid.UUID | None = None
 
     # --- registro -----------------------------------------------------------
 
@@ -167,11 +175,38 @@ class Sequencia:
             ).all()
 
     def _ja_tem_sequencia(self, contato_id: uuid.UUID) -> bool:
+        """True se o contato já tem uma sequência completa. Uma sequência órfã (o toque do dia 0 nunca
+        recebeu texto, há mais de `ORFA_DEPOIS_DE`) é desfeita aqui, para ser gerada de novo."""
         with self.deps.engine.connect() as conn:
-            return (
-                conn.scalar(select(sequencias.c.id).where(sequencias.c.contato_id == contato_id).limit(1))
-                is not None
+            seq = conn.execute(
+                select(sequencias.c.id, sequencias.c.criado_em).where(sequencias.c.contato_id == contato_id)
+            ).first()
+            if seq is None:
+                return False
+            dia0 = conn.scalar(
+                select(toques.c.status).where(toques.c.sequencia_id == seq.id, toques.c.dia == 0).limit(1)
             )
+        criado = seq.criado_em
+        if criado is not None and criado.tzinfo is None:
+            criado = criado.replace(tzinfo=UTC)  # SQLite devolve sem fuso
+        if dia0 in (None, "planejada") and criado is not None and datetime.now(UTC) - criado > ORFA_DEPOIS_DE:
+            self._desfazer_sequencia(seq.id)
+            return False
+        return True
+
+    def _desfazer_sequencia(self, sequencia_id: uuid.UUID) -> None:
+        with self.deps.engine.begin() as conn:
+            conn.execute(toques.delete().where(toques.c.sequencia_id == sequencia_id))
+            conn.execute(sequencias.delete().where(sequencias.c.id == sequencia_id))
+
+    def _contar_eventos(self, tipo: str, contato_id: uuid.UUID | None = None) -> int:
+        with self.deps.engine.connect() as conn:
+            consulta = select(func.count()).where(
+                eventos.c.empresa_id == self.empresa_id, eventos.c.tipo == tipo
+            )
+            if contato_id is not None:
+                consulta = consulta.where(eventos.c.contato_id == contato_id)
+            return int(conn.scalar(consulta) or 0)
 
     def _ultimo_dossie(self) -> Any:
         with self.deps.engine.connect() as conn:
@@ -292,6 +327,7 @@ class Sequencia:
             contato_id=contato.id,
         )
         sequencia_id = await asyncio.to_thread(self._gravar_sequencia, contato.id, estrategia)
+        self._sequencia_em_andamento = sequencia_id
         await asyncio.to_thread(self._gravar_toques_planejados, sequencia_id, estrategia.canal_e_cadencia)
 
         feedback: str | None = None
@@ -379,9 +415,11 @@ class Sequencia:
         if empresa is None or empresa.estado != PREPARANDO_ABORDAGEM or not empresa.dominio:
             return {}
         if await asyncio.to_thread(self._dominio_suprimido, empresa.dominio):
-            await self.evento(
-                "dominio_suprimido", "O domínio está na lista de supressão: nenhuma sequência gerada."
-            )
+            # Uma vez basta: o cron passa por aqui a cada 30 min e não deve encher a linha do tempo
+            if not await asyncio.to_thread(self._contar_eventos, "dominio_suprimido"):
+                await self.evento(
+                    "dominio_suprimido", "O domínio está na lista de supressão: nenhuma sequência gerada."
+                )
             return {}
 
         disjuntor = await asyncio.to_thread(verificar_disjuntor, self.deps.engine)
@@ -402,14 +440,59 @@ class Sequencia:
                 resultados[str(contato.id)] = "ja_tem_sequencia"
                 continue
             if contato.email and await asyncio.to_thread(self._email_suprimido, contato.email):
-                await self.evento(
-                    "contato_suprimido",
-                    f"O e-mail de {contato.nome} está na lista de supressão.",
-                    contato_id=contato.id,
-                )
+                if not await asyncio.to_thread(self._contar_eventos, "contato_suprimido", contato.id):
+                    await self.evento(
+                        "contato_suprimido",
+                        f"O e-mail de {contato.nome} está na lista de supressão.",
+                        contato_id=contato.id,
+                    )
                 resultados[str(contato.id)] = "contato_suprimido"
                 continue
-            resultados[str(contato.id)] = await self._gerar_para_contato(
+            if (
+                await asyncio.to_thread(self._contar_eventos, "sequencia_falhou", contato.id)
+                >= MAX_FALHAS_POR_CONTATO
+            ):
+                resultados[str(contato.id)] = "falhas_demais"
+                continue
+            resultados[str(contato.id)] = await self._gerar_com_protecao(
                 empresa, contato, achados, resumo, link_diagnostico
             )
         return resultados
+
+    async def _gerar_com_protecao(
+        self, empresa: Any, contato: Any, achados: list[dict], resumo: list[str],
+        link_diagnostico: str | None,
+    ) -> str:
+        """Isola a falha num contato (ADR 0019): desfaz a sequência parcial — senão ela ficaria para sempre
+        sem o texto do dia 0, invisível na Caixa de Aprovação — e registra na linha do tempo."""
+        self._sequencia_em_andamento = None
+        try:
+            return await self._gerar_para_contato(empresa, contato, achados, resumo, link_diagnostico)
+        except ErroIA as exc:
+            self._desfazer_parcial()
+            if exc.consumo is not None:
+                await self.acao(
+                    "sequencia", "", {"erro": str(exc)}, None, consumo=exc.consumo, contato_id=contato.id
+                )
+            falhas = await asyncio.to_thread(self._contar_eventos, "sequencia_falhou", contato.id) + 1
+            proxima = (
+                "Uma nova tentativa acontece sozinha em até 30 minutos."
+                if falhas < MAX_FALHAS_POR_CONTATO
+                else "Depois de várias tentativas, a geração automática parou para este contato."
+            )
+            await self.evento(
+                "sequencia_falhou",
+                f"A geração da sequência para {contato.nome} falhou: {exc}. {proxima}",
+                contato_id=contato.id,
+                tentativa=falhas,
+            )
+            return "falhou"
+        except BaseException:
+            # Tempo esgotado ou worker parando: síncrono, porque a tarefa já foi cancelada
+            self._desfazer_parcial()
+            raise
+
+    def _desfazer_parcial(self) -> None:
+        if self._sequencia_em_andamento is not None:
+            self._desfazer_sequencia(self._sequencia_em_andamento)
+            self._sequencia_em_andamento = None
