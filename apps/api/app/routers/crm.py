@@ -2,6 +2,7 @@
 nota de acessibilidade, próximo passo e responsável; mudança manual de estado registrada (ADR 0011)."""
 
 import uuid
+from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -13,14 +14,26 @@ from app.crm import (
     ABORDADAS,
     ORDEM_ESTADOS,
     ROTULO_ESTADO,
+    Abordagem,
     destinos_manuais,
     problemas,
     proximo_passo,
     transicao_permitida,
+    ultimas_atividades,
 )
 from app.db import get_db
 from app.deps import get_current_user, require_role
-from app.models import Auditoria, Contato, Empresa, EstadoProspect, Papel, Qualificacao, Usuario
+from app.models import (
+    Auditoria,
+    Contato,
+    Empresa,
+    EstadoProspect,
+    Papel,
+    Qualificacao,
+    Sequencia,
+    Toque,
+    Usuario,
+)
 from app.timeline import registrar_evento
 
 router = APIRouter(tags=["CRM"])
@@ -49,6 +62,8 @@ class CartaoOut(BaseModel):
     proximo_passo: str
     responsavel: str | None
     problema: str | None
+    ultima_atividade: datetime | None = None
+    mensagens_a_revisar: int = 0
     destinos: list[DestinoOut]
 
 
@@ -131,12 +146,34 @@ def _contatos_validos(db: Session, ids: list[uuid.UUID]) -> dict[uuid.UUID, int]
     return dict(linhas)
 
 
+def _abordagens(db: Session, ids: list[uuid.UUID]) -> dict[uuid.UUID, Abordagem]:
+    """Mensagens de dia 0 por empresa: quantas esperam revisão, quantas aprovadas esperam envio."""
+    if not ids:
+        return {}
+    linhas = db.execute(
+        select(Sequencia.empresa_id, Toque.status, Toque.decisao_humana, Toque.enviado_em)
+        .join(Toque, Toque.sequencia_id == Sequencia.id)
+        .where(Sequencia.empresa_id.in_(ids), Toque.dia == 0)
+    ).all()
+    contagem: dict[uuid.UUID, list[int]] = {}
+    for empresa_id, status_toque, decisao, enviado_em in linhas:
+        c = contagem.setdefault(empresa_id, [0, 0, 0])
+        c[2] += 1
+        if status_toque == "rascunho" and decisao is None:
+            c[0] += 1
+        elif decisao == "aprovado" and enviado_em is None:
+            c[1] += 1
+    return {e: Abordagem(a_revisar=a, aprovadas=b, sequencias=n) for e, (a, b, n) in contagem.items()}
+
+
 def montar_cartoes(db: Session, empresas: list[Empresa]) -> list[CartaoOut]:
     ids = [e.id for e in empresas]
     faixas = _ultimas_qualificacoes(db, ids)
     notas = _ultimas_notas(db, ids)
     validos = _contatos_validos(db, ids)
     alertas = problemas(db, ids)
+    atividades = ultimas_atividades(db, ids)
+    abordagens = _abordagens(db, ids)
     responsaveis = (
         dict(
             db.execute(
@@ -162,9 +199,13 @@ def montar_cartoes(db: Session, empresas: list[Empresa]) -> list[CartaoOut]:
                 faixa=faixa,
                 rotulo_faixa=ROTULO_FAIXA.get(faixa) if faixa else None,
                 nota_acessibilidade=notas.get(e.id),
-                proximo_passo=proximo_passo(e.estado, faixa, validos.get(e.id, 0), alertas.get(e.id)),
+                proximo_passo=proximo_passo(
+                    e.estado, faixa, validos.get(e.id, 0), alertas.get(e.id), abordagens.get(e.id)
+                ),
                 responsavel=responsaveis.get(e.responsavel_id),
                 problema=alertas.get(e.id),
+                ultima_atividade=atividades.get(e.id),
+                mensagens_a_revisar=abordagens[e.id].a_revisar if e.id in abordagens else 0,
                 destinos=destinos_out(e.estado),
             )
         )
@@ -177,6 +218,7 @@ def quadro(
     setor: str | None = Query(default=None, max_length=40),
     faixa: Faixa | None = None,
     minhas: bool = False,
+    atencao: bool = Query(default=False, description="Só as empresas com um problema para o vendedor olhar"),
     lote_id: uuid.UUID | None = None,
     db: Session = Depends(get_db),
     user: Usuario = Depends(get_current_user),
@@ -197,6 +239,9 @@ def quadro(
     if faixa:
         faixas = _ultimas_qualificacoes(db, [e.id for e in empresas])
         empresas = [e for e in empresas if faixas.get(e.id) == faixa]
+    if atencao:
+        com_problema = problemas(db, [e.id for e in empresas])
+        empresas = [e for e in empresas if e.id in com_problema]
 
     por_estado: dict[EstadoProspect, list[Empresa]] = {e: [] for e in ORDEM_ESTADOS}
     for e in empresas:

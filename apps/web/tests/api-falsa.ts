@@ -413,13 +413,14 @@ const DESTINO = (estado: string, rotulo: string, motivo_obrigatorio = false) => 
 export const CARTAO_FRIO = {
   id: "c-frio", nome: "Hospital Frio", dominio: "hospital-frio.com.br", estado: "QUALIFICANDO", setor: "saude",
   score: 30, faixa: "frio", rotulo_faixa: "Frio", nota_acessibilidade: 80, proximo_passo: "Decidir: seguir ou arquivar",
-  responsavel: "Marcos", problema: null,
+  responsavel: "Marcos", problema: null, ultima_atividade: new Date(Date.now() - 10 * 86_400_000).toISOString(),
   destinos: [DESTINO("MAPEANDO_DECISORES", "Mapeando decisores"), DESTINO("ARQUIVADO", "Arquivado", true)],
 };
 export const CARTAO_QUENTE = {
   id: "c-quente", nome: "Hospital Quente", dominio: "hospital-quente.com.br", estado: "PREPARANDO_ABORDAGEM",
   setor: "saude", score: 88, faixa: "quente", rotulo_faixa: "Quente", nota_acessibilidade: 12,
-  proximo_passo: "Aguarda a Fase 3 (abordagem)", responsavel: null, problema: null,
+  proximo_passo: "Revisar 2 mensagem(ns) na Caixa de Aprovação", responsavel: null, problema: null,
+  ultima_atividade: new Date(Date.now() - 3 * 3_600_000).toISOString(), mensagens_a_revisar: 2,
   destinos: [DESTINO("REUNIAO_AGENDADA", "Reunião agendada"), DESTINO("ARQUIVADO", "Arquivado", true)],
 };
 export const CARTAO_PROBLEMA = {
@@ -466,6 +467,8 @@ interface Opcoes {
   respostaEnvioLote?: { status: number; corpo: unknown };
   respostaMudancaEstado?: { status: number; corpo: unknown };
   lote?: unknown;
+  /** Cartões do CRM no lugar dos três padrão. */
+  cartoesCrm?: { id: string; estado: string; destinos: { estado: string }[] }[];
 }
 
 function json(route: Route, status: number, corpo: unknown) {
@@ -486,7 +489,11 @@ export async function prepararPainel(page: Page, opcoes: Opcoes = {}) {
   const acoesLote: unknown[] = [];
   let loteAtual: unknown = opcoes.lote ?? LOTE_PREVIA;
   const mudancas: unknown[] = [];
-  let cartoes: { id: string; estado: string; destinos: { estado: string }[] }[] = [CARTAO_FRIO, CARTAO_QUENTE, CARTAO_PROBLEMA];
+  let cartoes: { id: string; estado: string; destinos: { estado: string }[] }[] = opcoes.cartoesCrm ?? [
+    CARTAO_FRIO,
+    CARTAO_QUENTE,
+    CARTAO_PROBLEMA,
+  ];
   const consultasQuadro: string[] = [];
   let andamento = opcoes.andamento ?? ANDAMENTO_PADRAO;
   let consulta = 0;
@@ -562,7 +569,11 @@ export async function prepararPainel(page: Page, opcoes: Opcoes = {}) {
     if (url.pathname === "/crm/quadro") {
       consultasQuadro.push(url.search);
       const busca = url.searchParams.get("busca")?.toLowerCase();
-      return json(route, 200, montarQuadro(busca ? cartoes.filter((c) => JSON.stringify(c).toLowerCase().includes(busca)) : cartoes));
+      let filtrados = busca ? cartoes.filter((c) => JSON.stringify(c).toLowerCase().includes(busca)) : cartoes;
+      if (url.searchParams.get("atencao") === "true") {
+        filtrados = filtrados.filter((c) => (c as { problema?: string | null }).problema);
+      }
+      return json(route, 200, montarQuadro(filtrados));
     }
     if (url.pathname === "/crm/funil-detalhado") {
       return json(route, 200, {

@@ -569,6 +569,10 @@ export interface CartaoCRM {
   proximo_passo: string;
   responsavel: string | null;
   problema: string | null;
+  /** Último evento na linha do tempo (ISO 8601) — para achar quem está parado (ADR 0019). */
+  ultima_atividade?: string | null;
+  /** Mensagens de dia 0 esperando revisão na Caixa de Aprovação. */
+  mensagens_a_revisar?: number;
   destinos: DestinoEstado[];
 }
 
